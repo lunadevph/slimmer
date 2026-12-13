@@ -38,8 +38,13 @@ jobs:
           fi
           required=35
           if [[ "${{ inputs.source_only }}" == true ]]; then required=16; fi
-          for dir in /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL; do
+          # Reclaim unused SDKs only on this disposable hosted runner.
+          for dir in /usr/local/lib/android /usr/share/dotnet /usr/local/.ghcup \
+                     /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL \
+                     /opt/hostedtoolcache/go /usr/lib/jvm /opt/az /usr/lib/google-cloud-sdk \
+                     /usr/local/share/powershell /opt/google/chrome /opt/microsoft/msedge; do
             if (( $(df -B1 --output=avail . | tail -1) >= required * 1024**3 )); then break; fi
+            echo "Freeing $dir"
             sudo rm -rf -- "$dir"
           done
           df -h .
