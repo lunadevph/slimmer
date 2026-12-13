@@ -1,0 +1,82 @@
+name: Rebuild HyperOS 4 Lite
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_url:
+        description: HTTPS file or GitHub Actions run URL. Leave blank to use the SOURCE_URL secret.
+        type: string
+        required: false
+      source_only:
+        description: Only download and verify the input image
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  rebuild:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check source and free runner disk space
+        env:
+          SOURCE: ${{ inputs.source_url || secrets.SOURCE_URL }}
+        run: |
+          if [[ "$SOURCE" != https://* ]]; then
+            echo "::error::Provide an HTTPS source_url or set the SOURCE_URL repository secret."
+            exit 1
+          fi
+          required=35
+          if [[ "${{ inputs.source_only }}" == true ]]; then required=16; fi
+          for dir in /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL; do
+            if (( $(df -B1 --output=avail . | tail -1) >= required * 1024**3 )); then break; fi
+            sudo rm -rf -- "$dir"
+          done
+          df -h .
+          if (( $(df -B1 --output=avail . | tail -1) < required * 1024**3 )); then
+            echo "::error::Need at least $required GiB free on the runner."
+            exit 1
+          fi
+
+      - name: Build EROFS tools
+        if: ${{ !inputs.source_only }}
+        run: bash .github/scripts/erofs.sh
+
+      - name: Verify input and run the kit
+        env:
+          SOURCE: ${{ inputs.source_url || secrets.SOURCE_URL }}
+          GH_TOKEN: ${{ secrets.SOURCE_TOKEN || github.token }}
+          EROFS_TOOLS_DIR: ${{ runner.temp }}/erofs/bin
+        run: |
+          args=()
+          if [[ "${{ inputs.source_only }}" == true ]]; then args+=(--source-only); fi
+          bash rebuild-hyperos4-lite.sh "${args[@]}" "$SOURCE"
+
+      - name: Check and stage the final image
+        if: ${{ !inputs.source_only }}
+        run: |
+          cd hyperos4-lite-build.*/lite
+          sha256sum -c image-sha256.txt
+          cat image-sha256.txt >> "$GITHUB_STEP_SUMMARY"
+          mkdir "$GITHUB_WORKSPACE/output"
+          mv -- *.super.sparse.img *.txt "$GITHUB_WORKSPACE/output/"
+
+      - name: Upload verified image and reports
+        if: ${{ !inputs.source_only }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: HyperOS4-serenity-Lite-5120MiB
+          path: output/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7

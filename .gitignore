@@ -1,0 +1,7 @@
+*.zip
+*.img
+*.part
+*.so
+__pycache__/
+hyperos4-lite-build.*/
+/output/

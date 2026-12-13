@@ -1,0 +1,17 @@
+product/data-app/GlobalWPSLITE
+product/data-app/MICOMMUNITY_OVERSEA
+product/data-app/MISTORE_OVERSEA
+product/data-app/MIUICompassGlobal
+product/data-app/MIUIHuanjiGlobal
+product/data-app/MIUINotes
+product/data-app/MiuiCalendarGlobal
+product/data-app/MIDrop
+product/data-app/MiuiScanner
+product/data-app/SmartHome
+product/app/GoogleOne_arm64
+product/app/Gemini_arm64
+product/app/TiktokSubPkg
+product/priv-app/AppFinder
+product/priv-app/com.dti.aone
+product/priv-app/com.dti.millicom
+product/ai/taiyi

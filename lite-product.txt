@@ -1,0 +1,13 @@
+data-app/MiGalleryLockScreenGlobalOs4
+data-app/MIUIWeatherGlobal
+data-app/MIUICalculatorGlobal
+data-app/MIMediaEditorGlobal
+data-app/MIUIScreenRecorder
+app/Chrome64
+app/YouTube
+app/SpeechServicesByGoogle
+app/MiBugReportOS4Global
+priv-app/VelvetCtS
+priv-app/MIUIMusicGlobal
+priv-app/MIUIAICR
+priv-app/Wellbeing
