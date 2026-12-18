@@ -1,0 +1,21 @@
+diff --git a/tools/hyperos4-keep-five/no-app-cuts/lite-mi_ext.txt b/tools/hyperos4-keep-five/no-app-cuts/lite-mi_ext.txt
+index 1d0cc2e..3451e16 100644
+--- a/tools/hyperos4-keep-five/no-app-cuts/lite-mi_ext.txt
++++ b/tools/hyperos4-keep-five/no-app-cuts/lite-mi_ext.txt
+@@ -3,7 +3,6 @@ product/data-app/MICOMMUNITY_OVERSEA
+ product/data-app/MISTORE_OVERSEA
+ product/data-app/MIUICompassGlobal
+ product/data-app/MIUIHuanjiGlobal
+-product/data-app/MiuiCalendarGlobal
+ product/data-app/MIDrop
+ product/data-app/MiuiScanner
+ product/data-app/SmartHome
+diff --git a/tools/hyperos4-keep-five/no-app-cuts/lite-product.txt b/tools/hyperos4-keep-five/no-app-cuts/lite-product.txt
+index a6f32b8..d9159e0 100644
+--- a/tools/hyperos4-keep-five/no-app-cuts/lite-product.txt
++++ b/tools/hyperos4-keep-five/no-app-cuts/lite-product.txt
+@@ -1,4 +1,3 @@
+-data-app/MiGalleryLockScreenGlobalOs4
+ data-app/MIUIWeatherGlobal
+ data-app/MIUICalculatorGlobal
+ data-app/MIUIScreenRecorder
