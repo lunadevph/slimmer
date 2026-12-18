@@ -1,0 +1,5 @@
+product_a lz4default
+mi_ext_a lz4default
+system_ext_a lz4default
+system_a lz4basic
+vendor_a lz4basic

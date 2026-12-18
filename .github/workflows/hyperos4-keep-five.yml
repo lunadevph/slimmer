@@ -1,0 +1,78 @@
+name: Build HyperOS 4 Lite Keep Five
+"on":
+  push:
+    branches: [keep-five-20261218]
+    paths:
+      - .github/workflows/hyperos4-keep-five.yml
+      - tools/hyperos4-keep-five/**
+  workflow_dispatch:
+    inputs:
+      upload_artifact:
+        description: Publish one ZIP artifact (public on Slimmer)
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: hyperos4-keep-five-${{ github.repository }}
+  cancel-in-progress: false
+jobs:
+  keep-five:
+    name: Build and verify stock-fit image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Check out the build recipe
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Free runner disk space
+        shell: bash
+        run: |
+          set -euo pipefail
+          # These preinstalled SDKs are not used by the job, which runs only
+          # on a fresh GitHub-hosted Linux VM.
+          sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache
+          free=$(df -PB1 "$GITHUB_WORKSPACE" | awk 'NR==2 {print $4}')
+          echo "Available workspace bytes: $free"
+          test "$free" -ge 26843545600 || { echo "::error::This host needs at least 25 GiB free for the firmware build."; exit 1; }
+      - name: Build a single verified sparse super image
+        shell: bash
+        env:
+          HYPEROS_SOURCE: ${{ secrets.HYPEROS_SOURCE_URL || 'https://pixeldrain.net/api/file/XDBsk2f3' }}
+        run: |
+          set -euo pipefail
+          mkdir -p actions-work dist
+          docker run --rm -e HYPEROS_SOURCE -v "$GITHUB_WORKSPACE:/work" -w /work debian:13-slim bash -euc '
+            apt-get -qq update
+            apt-get -yqq install --no-install-recommends ca-certificates curl gcc libc6-dev python3 xz-utils libselinux1 libuuid1 liblz4-1 liblzma5 zlib1g libdeflate0 libzstd1 libxxhash0 libcurl4t64 libssl3t64 libjson-c5
+            cd /work/actions-work
+            bash /work/tools/hyperos4-keep-five/build-keep-five.sh "$HYPEROS_SOURCE"
+            d=$(find . -mindepth 1 -maxdepth 1 -type d -name "hos4-keep-five.*" -print -quit)
+            test -n "$d"
+            cd "$d/lite"
+            sha256sum -c SHA256SUMS.txt
+            img=HyperOS4-serenity-Lite-KeepFive-5120MiB.super.sparse.img
+            mv -- "$img" SHA256SUMS.txt verified-layout.txt /work/dist/
+            chmod 644 /work/dist/*
+            cd /work
+            rm -rf -- actions-work
+          '
+          (
+            echo '### Keep Five / Redmi A5'
+            echo 'Five restored components; no extra removals. Verified offline, not boot tested.'
+            echo
+            echo '~~~~text'
+            head -n 2 dist/verified-layout.txt
+            cat dist/SHA256SUMS.txt
+            echo '~~~~'
+          ) >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish the approved ZIP artifact
+        if: ${{ (github.event_name == 'push' && contains(github.event.head_commit.message, '[publish keep-five]')) || (github.event_name == 'workflow_dispatch' && inputs.upload_artifact) }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: HyperOS4-Lite-KeepFive-5120MiB
+          path: dist/
+          compression-level: 6
+          retention-days: 1
+          if-no-files-found: error
