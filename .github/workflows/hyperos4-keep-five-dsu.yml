@@ -1,0 +1,85 @@
+name: Package Keep Five DSU
+"on":
+  push:
+    branches: [keep-five-dsu-20261218]
+    paths:
+      - .github/workflows/hyperos4-keep-five-dsu.yml
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the experimental DSU ZIP publicly on Slimmer
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: keep-five-dsu
+  cancel-in-progress: false
+jobs:
+  dsu:
+    name: Package and verify raw partition ZIP
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Extract the verified Keep Five artifact
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(df -PB1 . | awk 'NR==2 {print $4}')" -ge 12000000000
+          curl -fsSL --retry 2 --connect-timeout 15 -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/lunadevph/slimmer/actions/artifacts/17199311693/zip" -o keep-five-download.zip
+          echo '0997f14b67557367a529d02204f1550e9136f036568fb9dde945acba92278830  keep-five-download.zip' | sha256sum -c -
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          import shutil
+          import zipfile
+          target = 'HyperOS4-serenity-Lite-KeepFive-5120MiB.super.sparse.img'
+          with zipfile.ZipFile('keep-five-download.zip') as z:
+              matches = [i for i in z.infolist() if i.filename == target and i.file_size == 5298233600]
+              if len(matches) != 1:
+                  raise SystemExit('Missing or unexpected input image')
+              manifest = z.getinfo('SHA256SUMS.txt')
+              if not 0 < manifest.file_size < 1024:
+                  raise SystemExit('Unexpected input manifest size')
+              digest, name = z.read(manifest).decode('ascii').split()
+              if name != target or not re.fullmatch(r'[a-f0-9]{64}', digest):
+                  raise SystemExit('Invalid input manifest')
+              Path('input-sha256.txt').write_text(digest)
+              with z.open(matches[0]) as src, open(target, 'xb') as dst:
+                  shutil.copyfileobj(src, dst, 8 * 1024**2)
+          PY
+          rm keep-five-download.zip
+      - name: Build and verify the DSU ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir dist
+          IMG=HyperOS4-serenity-Lite-KeepFive-5120MiB.super.sparse.img
+          OUT=dist/HyperOS4-serenity-Lite-KeepFive-DSU-Experimental.zip
+          python3 tools/hyperos4-keep-five/package-dsu.py "$IMG" "$OUT" --expected-sha256 "$(cat input-sha256.txt)" | tee dsu-report.txt
+          rm -- "$IMG"
+          {
+            echo '### Experimental DSU package'
+            echo 'Raw EROFS image entries in a stored ZIP. No AVB changes or Redmi A5 boot test.'
+            echo
+            echo '~~~text'
+            wc -c "$OUT"
+            tail -n 10 dsu-report.txt
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish the approved experimental ZIP
+        if: ${{ (github.event_name == 'push' && contains(github.event.head_commit.message, '[publish keep-five dsu]')) || (github.event_name == 'workflow_dispatch' && inputs.publish) }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: HyperOS4-serenity-Lite-KeepFive-DSU-Experimental
+          path: dist/HyperOS4-serenity-Lite-KeepFive-DSU-Experimental.zip
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
