@@ -1,0 +1,102 @@
+name: Build HyperOS 4 Lite AI Restore DSU
+"on":
+  push:
+    branches: [ai-restore-dsu-20261218]
+    paths: [.github/workflows/hyperos4-ai-restore-dsu.yml]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the approved experimental DSU ZIP
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: ai-restore-dsu
+  cancel-in-progress: false
+jobs:
+  dsu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Prepare runner space
+        run: |
+          set -euo pipefail
+          sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache
+          test "$(df -PB1 . | awk 'NR==2 {print $4}')" -ge 26843545600
+      - name: Apply exact AI Restore changes
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          base = Path('tools/hyperos4-keep-five')
+          def change(path, before, after):
+              f = base / path
+              text = f.read_text()
+              if text.count(before) != 1:
+                  raise SystemExit(f'Unexpected base recipe: {f}')
+              f.write_text(text.replace(before, after))
+          change('no-app-cuts/lite-product.txt', 'data-app/MiGalleryLockScreenGlobalOs4\n', 'priv-app/PersonalSafety\n')
+          change('no-app-cuts/lite-product.txt', 'priv-app/MIUIAICR\n', '')
+          change('no-app-cuts/lite-mi_ext.txt', 'product/data-app/MiuiCalendarGlobal\n', '')
+          (base / 'no-app-cuts/lite-vendor.txt').write_text('etc/init/univiewdv.rc\netc/init/uniview-default.rc\n')
+          change('no-app-cuts/repack.sh', 'case "$p" in\n', 'case "$p" in\nvendor_a) mapfile -t skip < no-app-cuts/lite-vendor.txt ;;\n')
+          change('build-keep-five.sh', '  case "$p" in\n', '  case "$p" in\n    vendor_a) mapfile -t skip < no-app-cuts/lite-vendor.txt ;;\n')
+          PY
+      - name: Rebuild and verify AI Restore
+        shell: bash
+        env:
+          HYPEROS_SOURCE: ${{ secrets.HYPEROS_SOURCE_URL || 'https://pixeldrain.net/api/file/XDBsk2f3' }}
+        run: |
+          set -euo pipefail
+          mkdir -p actions-work dist
+          docker run --rm -e HYPEROS_SOURCE -v "$GITHUB_WORKSPACE:/work" -w /work debian:13-slim bash -euc '
+            apt-get -qq update
+            apt-get -yqq install --no-install-recommends ca-certificates curl gcc libc6-dev python3 xz-utils libselinux1 libuuid1 liblz4-1 liblzma5 zlib1g libdeflate0 libzstd1 libxxhash0 libcurl4t64 libssl3t64 libjson-c5
+            cd /work/actions-work
+            bash /work/tools/hyperos4-keep-five/build-keep-five.sh "$HYPEROS_SOURCE"
+            d=$(find . -mindepth 1 -maxdepth 1 -type d -name "hos4-keep-five.*" -print -quit)
+            test -n "$d"
+            cd "$d"
+            export LD_LIBRARY_PATH="$PWD/tools/usr/lib/x86_64-linux-gnu"
+            D=tools/usr/bin/dump.erofs
+            PROD=lite/product_a_lz4default.img
+            MI=lite/mi_ext_a_lz4default.img
+            V=lite/vendor_a_lz4basic.img
+            "$D" --ls --path=/data-app "$PROD" > product-data.list
+            "$D" --ls --path=/product/data-app "$MI" > mi-data.list
+            "$D" --ls --path=/priv-app "$PROD" > product-priv.list
+            "$D" --ls --path=/etc/init "$V" > vendor-init.list
+            grep -qw MIUIAICR product-priv.list
+            "$D" --ls --path=/product/ai "$MI" > mi-ai.list
+            grep -qw taiyi mi-ai.list
+            grep -qw MiGalleryLockScreenGlobalOs4 product-data.list
+            grep -qw MIUIDeskClockGlobal product-data.list
+            grep -qw MiuiCalendarGlobal mi-data.list
+            grep -qw MIUISoundRecorderTargetSdk30Global mi-data.list
+            grep -q "[[:space:]]" product-priv.list
+            grep -q "[[:space:]]" vendor-init.list
+            if grep -qw PersonalSafety product-priv.list || grep -E "univiewdv[.]rc|uniview-default[.]rc" vendor-init.list; then exit 1; fi
+            cp /work/tools/hyperos4-keep-five/package-dsu.py .
+            cd lite
+            sha256sum -c SHA256SUMS.txt
+            sha=$(cut -d " " -f 1 SHA256SUMS.txt)
+            img=HyperOS4-serenity-Lite-KeepFive-5120MiB.super.sparse.img
+            out=/work/dist/HyperOS4-serenity-Lite-AIRestore-DSU-Experimental.zip
+            PYTHONPATH=.. python3 ../package-dsu.py "$img" "$out" --expected-sha256 "$sha" | tee /work/dsu-report.txt
+            head -n 2 verified-layout.txt >> /work/dsu-report.txt
+            chmod 644 "$out"
+          '
+          cat dsu-report.txt >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish approved experimental DSU
+        if: ${{ (github.event_name == 'push' && contains(github.event.head_commit.message, '[publish ai-restore dsu]')) || (github.event_name == 'workflow_dispatch' && inputs.publish) }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: HyperOS4-serenity-Lite-AIRestore-DSU-Experimental
+          path: dist/HyperOS4-serenity-Lite-AIRestore-DSU-Experimental.zip
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
