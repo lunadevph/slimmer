@@ -1,0 +1,9 @@
+diff --git a/tools/hyperos4-keep-five/no-app-cuts/lite-product.txt b/tools/hyperos4-keep-five/no-app-cuts/lite-product.txt
+index d9159e0..29349b8 100644
+--- a/tools/hyperos4-keep-five/no-app-cuts/lite-product.txt
++++ b/tools/hyperos4-keep-five/no-app-cuts/lite-product.txt
+@@ -7,3 +7,4 @@ app/SpeechServicesByGoogle
+ priv-app/VelvetCtS
+ priv-app/MIUIMusicGlobal
+ priv-app/MIUIAICR
++priv-app/PersonalSafety

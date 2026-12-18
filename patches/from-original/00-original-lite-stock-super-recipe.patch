@@ -1,0 +1,740 @@
+diff --git a/tools/hyperos4-keep-five/build-keep-five.sh b/tools/hyperos4-keep-five/build-keep-five.sh
+new file mode 100644
+index 0000000..14cc618
+--- /dev/null
++++ b/tools/hyperos4-keep-five/build-keep-five.sh
+@@ -0,0 +1,50 @@
++#!/bin/bash
++set -euo pipefail
++umask 077
++base=$(cd "$(dirname "$0")" && pwd)
++[[ $# == 1 ]] || { echo "Usage: bash build-keep-five.sh ORIGINAL_PORT_ZIP_OR_DIRECT_HTTPS_URL" >&2; exit 2; }
++source_ref=$1
++if [[ "$source_ref" != https://* ]]; then source_ref=$(realpath -- "$source_ref"); fi
++work=$(mktemp -d "$PWD/hos4-keep-five.XXXXXX")
++printf 'Build directory: %s\n' "$work"
++cd "$work"
++cp "$base"/{prepare_source.py,inspect_super.py,make_super.py,verify_source_partitions.py,verify_retained.py,image_tar.py,verify_fs.sh,record_meta.c,layout-metadata-only.sparse.gz.b64,trusted-partitions.sha256} .
++cp -r "$base/no-app-cuts" .
++base64 -d layout-metadata-only.sparse.gz.b64 | gzip -dc > layout-metadata-only.sparse
++printf '%s  %s\n' '5bfa3a5740f3826fee99a6f85f5a1d94d5aa4dbb876c24e408ce1252efda1d45' layout-metadata-only.sparse | sha256sum -c -
++mkdir -p tools/usr/bin verified-parts lite
++if [[ -n "${EROFS_TOOLS_DIR:-}" ]]; then
++  for t in fsck.erofs dump.erofs mkfs.erofs; do ln -s "$EROFS_TOOLS_DIR/$t" "tools/usr/bin/$t"; done
++else
++  curl -fsSL --retry 2 https://deb.debian.org/debian/pool/main/e/erofs-utils/erofs-utils_1.9.4-1_amd64.deb -o tools/erofs.deb
++  curl -fsSL --retry 2 'https://deb.debian.org/debian/pool/main/libx/libxml2/libxml2-16_2.15.4+dfsg-1~bpo13+1_amd64.deb' -o tools/libxml.deb
++  dpkg-deb -x tools/erofs.deb tools
++  dpkg-deb -x tools/libxml.deb tools
++fi
++export LD_LIBRARY_PATH="$PWD/tools/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}"
++tools/usr/bin/mkfs.erofs -V
++cc -O2 -fPIC -shared -o record_meta.so record_meta.c
++python3 prepare_source.py "$source_ref" "$PWD"
++python3 verify_source_partitions.py super.sparse.img verified-parts/original
++rm -f -- super.sparse.img source-download
++ln -s verified-parts/original parts
++replace=()
++while read -r p mode; do
++  [[ "$p" =~ ^(product_a|mi_ext_a|system_ext_a|system_a|vendor_a)$ ]]
++  bash no-app-cuts/repack.sh "$p" "$mode"
++  rm -f "no-app-cuts/$p.tar"
++  target="${p}_$mode"
++  skip=()
++  case "$p" in
++    product_a) mapfile -t skip < no-app-cuts/lite-product.txt ;;
++    mi_ext_a) mapfile -t skip < no-app-cuts/lite-mi_ext.txt ;;
++  esac
++  bash verify_fs.sh "$target" "$PWD/tree-$p" "$PWD/$p.attrs" "${skip[@]}"
++  replace+=("$p=lite/$target.img")
++  rm -rf "tree-$p" "no-app-cuts/$p.tar"
++done < no-app-cuts/recipe.txt
++python3 make_super.py plan "${replace[@]}" | tee lite/layout-plan.txt
++python3 make_super.py build "${replace[@]}" | tee lite/verified-layout.txt
++mv lite/HyperOS4-serenity-Lite-5120MiB.super.sparse.img lite/HyperOS4-serenity-Lite-KeepFive-5120MiB.super.sparse.img
++(cd lite; sha256sum HyperOS4-serenity-Lite-KeepFive-5120MiB.super.sparse.img > SHA256SUMS.txt)
++echo "Done. See $work/lite"
+diff --git a/tools/hyperos4-keep-five/image_tar.py b/tools/hyperos4-keep-five/image_tar.py
+new file mode 100644
+index 0000000..92b38c5
+--- /dev/null
++++ b/tools/hyperos4-keep-five/image_tar.py
+@@ -0,0 +1,22 @@
++import os,sys,tarfile,base64,urllib.parse
++rt=os.path.abspath(sys.argv[1]); owners={};attrs={};skip=[s.strip('/') for s in sys.argv[3:]]
++for line in open(sys.argv[2],encoding='ascii'):
++ fields=line.rstrip('\n').split(' ')
++ tag, hexpath, a,b=fields
++ p=os.fsdecode(bytes.fromhex(hexpath))
++ name=os.path.relpath(p,rt)
++ if name=='..' or name.startswith('../'):raise ValueError(p)
++ if tag=='O':owners[name]=(int(a),int(b))
++ elif tag=='X':attrs.setdefault(name,{})["LIBARCHIVE.xattr."+urllib.parse.quote_from_bytes(bytes.fromhex(a),safe="._-")]=base64.b64encode(bytes.fromhex(b)).decode().rstrip('=')
++def filt(t):
++ n=os.path.normpath(t.name)
++ if any(n==x or n.startswith(x+'/') for x in skip):return None
++ if n not in owners and t.islnk() and os.path.normpath(t.linkname) in owners:
++  uid,gid=owners[os.path.normpath(t.linkname)]
++ elif n in owners:uid,gid=owners[n]
++ else:raise KeyError(n)
++ t.uid,t.gid,t.uname,t.gname=uid,gid,'',''
++ t.pax_headers.update(attrs.get(n,{}))
++ return t
++with tarfile.open(fileobj=sys.stdout.buffer,mode='w|',format=tarfile.PAX_FORMAT) as t:
++ t.add(rt,arcname='.',filter=filt)
+diff --git a/tools/hyperos4-keep-five/inspect_super.py b/tools/hyperos4-keep-five/inspect_super.py
+new file mode 100644
+index 0000000..46ddfb4
+--- /dev/null
++++ b/tools/hyperos4-keep-five/inspect_super.py
+@@ -0,0 +1,78 @@
++import sys,struct as s,hashlib as h, bisect, os
++U=s.unpack_from
++class Sparse:
++ def __init__(self,f,prefix=False):
++  self.f=f
++  magic,v,_,fh,ch,self.b,self.n,c,_=s.unpack('<I4H4I',f.read(28))
++  assert magic==0xed26ff3a and v==1 and fh>=28 and ch>=12
++  self.chunks=[]; self.starts=[]; at=0; f.seek(fh)
++  for i in range(c):
++   header=f.read(ch)
++   if prefix and len(header)!=ch:break
++   t,_,n,sz=U('<HHII',header)
++   pos=f.tell(); k=n*self.b
++   assert t in (0xcac1,0xcac2,0xcac3,0xcac4)
++   assert sz-ch==({0xcac1:k,0xcac2:4,0xcac3:0,0xcac4:4}[t])
++   if k:
++    self.starts.append(at);self.chunks.append((at+k,t,pos));at+=k
++   f.seek(pos+sz-ch)
++  if not prefix:
++   assert at==self.n*self.b and f.tell()==os.fstat(f.fileno()).st_size
++ def read(self,a,n):
++  out=bytearray()
++  while n:
++   i=bisect.bisect_right(self.starts,a)-1; assert i>=0
++   end,t,pos=self.chunks[i]; base=self.starts[i]; sz=min(n,end-a); assert sz>0
++   if t==0xcac1:
++    self.f.seek(pos+a-base);d=self.f.read(sz)
++   elif t==0xcac2:
++    self.f.seek(pos); o=(a-base)%4; d=(self.f.read(4)*((sz+o+3)//4))[o:o+sz]
++   else:d=bytes(sz)
++   assert len(d)==sz
++   out+=d; a+=sz;n-=sz
++  return bytes(out)
++def metadata(a, first_only=False):
++ print('sparse_geometry',a.n*a.b)
++ g=a.read(4096,52); magic,sz,digest,maxs,slots,bs=U('<II32sIII',g)
++ assert magic==0x616c4467 and sz==52 and h.sha256(g[:8]+bytes(32)+g[40:]).digest()==digest
++ print('metadata_max, slots, block_size',maxs,slots,bs)
++ allparts=[]
++ assert 1 <= slots <= 8 and 4096 <= maxs <= 1024*1024 and bs == 4096
++ for slot in range(1 if first_only else slots):
++  start=12288+slot*maxs
++  x=a.read(start,128);magic,maj,mi,z=U('<IHHI',x)
++  assert (magic,maj)==(0x414c5030,10)
++  x=a.read(start,z); tt=U('<I',x,44)[0]; tb=a.read(start+z,tt)
++  assert h.sha256(x[:12]+bytes(32)+x[44:]).digest()==x[12:44]
++  assert h.sha256(tb).digest()==x[48:80]
++  def table(index,fmt):
++   off,count,step=U('<III',x,80+12*index)
++   assert step==s.calcsize(fmt) and off+count*step<=len(tb)
++   return [U(fmt,tb,off+j*step) for j in range(count)]
++  nm=lambda b:b.rstrip(b'\x00').decode()
++  ps=table(0,'<36s4I'); ext=table(1,'<QIQI'); gs=table(2,'<36sIQ'); ds=table(3,'<QIIQ36sI')
++  print('slot, version, flags',slot,maj,mi,(U('<I',x,128)[0] if z>=132 else 0))
++  print('devices', [(t[:4],nm(t[4]),t[5]) for t in ds]);print('groups',[(nm(a),b,c) for a,b,c in gs])
++  parts={}
++  for name,attr,first,num,group in ps:
++   name=nm(name); ee=ext[first:first+num]; parts[name]=ee
++   print(name,nm(gs[group][0]),sum(e[0]*512 for e in ee),ee,attr)
++  total=sum(e[0]*512 for ee in parts.values() for e in ee)
++  print('total_partition_bytes',total,'over_5gib_bytes',total-5*2**30)
++  allparts.append(parts)
++ return allparts
++if __name__=='__main__':
++ fn=sys.argv[1]
++ with open(fn,'rb') as f:
++  a=Sparse(f,'--prefix' in sys.argv); parts=metadata(a)
++  if len(sys.argv)>2 and sys.argv[2]=='--extract':
++   os.makedirs('parts',exist_ok=True)
++   for name in sys.argv[3:]:
++    with open('parts/'+name+'.img','wb') as out:
++     for count,typ,beg,dev in parts[0][name]:
++      assert typ in (0,1) and dev==0
++      for x in range(0,count*512,8*2**20):
++       n=min(8*2**20,count*512-x); d=a.read(beg*512+x,n) if typ==0 else bytes(n)
++       if d.count(0)==len(d):out.seek(len(d),1)
++       else:out.write(d)
++     out.truncate()
+diff --git a/tools/hyperos4-keep-five/layout-metadata-only.sparse.gz.b64 b/tools/hyperos4-keep-five/layout-metadata-only.sparse.gz.b64
+new file mode 100644
+index 0000000..14d31f5
+--- /dev/null
++++ b/tools/hyperos4-keep-five/layout-metadata-only.sparse.gz.b64
+@@ -0,0 +1,52 @@
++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
++DWYaOmflXjeU+TrTdAOZB2djb7ZH5Y1EbH8gKhfjD5bBqLzdFntjOCrnnnVFL8ajnqdLO6L9Q9tX
++y/nePbH9I6vlvfOHY5/Tt1pOL1yO9t9MrJaZ7JVUZbS86efVRDmXzMyMpfK5oeR4qljOlXOFsdIP
++/zwGE+v3p9frj+5t5zf7pcp4tujnEgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
++AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB+CUf7z5zaGhIhNIXQdeHtnVdXd157mCzeHLk1+2jy
+++svde88tvp5dSh1euHvxfX9rCH0Hjz8/cPqPno/Djwfede2b6n7R3rN46fP9E0+mTn760L2/9pnb
++qutYdc03h9BRve6qrrmWEJpr51VXZ+vycaE3fLn+TJPZsUyhmMyMjuSTqXV6mmLX2irNlMrZ/MaZ
+++KqM5ZJDlVK5sH5kuS8RyxQydZpjmeZYJp9LZqfL9WO1vpa136durtbXujaz4TlbYpmVe71hpi2W
++GS8WMpWh+l+o1te+9pzl+aTrZDpW6sR3M91sJjbTdNhkpjbT9CZmGs+szDTdSCY203SDmYbOWbnX
++DWW+zjTdQObB2dib7VF5IxHbH4jKxfiDZTAqb7fF3hiOyrlnXdGL8ajn6dKOaP/Q9tVyvndPbP/I
++annv/OHY5/StltMLl6P9NxOrZSZ7JVUZLW/6eTVRziUzM2OpfG4oOZ4qlnPlXGGs9MM/j8HE+v3p
++9fqje9v5zX6pMp4t+rkEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
++AAAAAAAAAAAAAAAAAAAAAAAAgF/C0f4zp7aGRAhNIXRdeHvn1dWd1x4mizdHbs0+mrz+cvfec4uv
++Z5dShxfuXnzf3xpC38Hjzw+c/qPn4/DjgXdd+6a6X7T3LF76fP/Ek6mTnz5076995rbqOlZd880h
++dFSvu6prriWE5tp51dXZunxc6A1frj/TZHYsUygmM6Mj+WRqnZ6m2LW2SjOlcja/cSa+KmO55FCl
++VC6sH1nuS8QyhUyd5limOZbJ55LZ6XL9WK2vZe33qZur9bWuzWx4zpZYZuVeb5hpi2XGi4VMZaj+
++F6r1ta89Z3k+6TqZjpU68d1MN5uJzTQdNpmpzTS9iZnGMyszTTeSic003WCmoXNW7nVDma8zTTeQ
++eXA29mZ7VN5IxPYHonIx/mAZjMrbbbE3hqNy7llX9GI86nm6tCPaP7R9tZzv3RPbP7Ja3jt/OPY5
++favl9MLlaP/NxGqZyV5JVUbLm35eTZRzyczMWCqfG0qOp4rlXDlXGCv98M9jMLF+f3q9/ujedn6z
++X6qMZ4t+LgEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
++AAAAAAAAAAAAAADgl/Dq9xDu/3kw/Fat/xerh6FzNDAGAA==
+diff --git a/tools/hyperos4-keep-five/make_super.py b/tools/hyperos4-keep-five/make_super.py
+new file mode 100644
+index 0000000..5dcaae6
+--- /dev/null
++++ b/tools/hyperos4-keep-five/make_super.py
+@@ -0,0 +1,107 @@
++import argparse, hashlib, os, struct, shutil, sys
++from inspect_super import Sparse, metadata
++I=struct.unpack_from
++P=struct.pack
++H=lambda x:hashlib.sha256(x).digest()
++M=2**20
++BS=4096
++LIMIT=5120*M
++MAXGROUP=LIMIT-4*M
++p=argparse.ArgumentParser()
++p.add_argument('mode',choices=['plan','build'])
++p.add_argument('replacements',nargs='*')
++a=p.parse_args()
++native=dict(x.split('=',1) for x in a.replacements)
++with open('layout-metadata-only.sparse','rb') as f:
++ source=Sparse(f)
++ geom=source.read(4096,52)
++ mg,gl,_,maxs,slots,logical=I('<II32sIII',geom)
++ assert (mg,gl,maxs,slots,logical)==(0x616c4467,52,65536,3,BS)
++ backup=source.read(8192,52)
++ assert geom==backup and H(geom[:8]+bytes(32)+geom[40:])==geom[8:40]
++ atmeta=12288
++ proto=source.read(atmeta,256)
++ mg,major,minor,hs=I('<IHHI',proto)
++ assert (mg,major,minor,hs)==(0x414c5030,10,2,256)
++ tt=I('<I',proto,44)[0]
++ original=source.read(atmeta+hs,tt)
++ assert H(original)==proto[48:80] and H(proto[:12]+bytes(32)+proto[44:])==proto[12:44]
++ for i in range(2*slots):
++  assert source.read(atmeta+i*maxs,hs+tt)==proto+original
++ def tab(k,fmt):
++  start,count,step=I('<III',proto,80+12*k)
++  assert step==struct.calcsize(fmt) and start+count*step<=len(original)
++  return [I(fmt,original,start+i*step) for i in range(count)]
++ src_parts=tab(0,'<36s4I')
++ src_ext=tab(1,'<QIQI')
++ src_groups=tab(2,'<36sIQ')
++ dev,=tab(3,'<QIIQ36sI')
++ assert dev==(2048,M,0,10200547328,b'super'.ljust(36,b'\0'),0)
++ assert I('<I',proto,128)==(1,)
++ cursor=M; ext=[]; parts=[]; imagefiles=[]; groups_usage=[0]*len(src_groups)
++ used=set()
++ for n,attr,j,num,group in src_parts:
++  name=n.rstrip(b'\0').decode('ascii')
++  assert name.isascii() and name.replace('_','').isalnum()
++  assert attr==1 and num in (0,1)
++  ni=len(ext)
++  if num:
++   assert src_ext[j][1]==0 and src_ext[j][3]==0 and name.endswith('_a')
++   fn=native.get(name,'parts/'+name+'.img')
++   size=os.path.getsize(fn);assert size>0 and size%BS==0
++   if name in native:used.add(name)
++   else:assert size==src_ext[j][0]*512
++   cursor=(cursor+M-1)//M*M
++   ext.append(P('<QIQI',size//512,0,cursor//512,0))
++   imagefiles.append((name,cursor,fn,size))
++   cursor+=size;groups_usage[group]+=size
++  parts.append(P('<36s4I',n,attr,ni,num,group))
++ assert used==native.keys()
++ print('total_payload_bytes',sum(groups_usage))
++ print('last_byte_exclusive',cursor,'bytes_remaining',LIMIT-cursor)
++ for name,off,fn,size in imagefiles:print(name,off,size,fn)
++ if a.mode=='plan':sys.exit(0 if cursor<=LIMIT and all(x<=MAXGROUP for x in groups_usage) else 2)
++ if cursor>LIMIT or any(x>MAXGROUP for x in groups_usage):sys.exit('Over budget; no image written')
++ groups=[P('<36sIQ',n,f,MAXGROUP if z else 0) for n,f,z in src_groups]
++ device=[P('<QIIQ36sI',*dev[:3],LIMIT,*dev[4:])]
++ blob=bytearray(); hdr=bytearray(proto)
++ for i,(entries,step) in enumerate(zip([parts,ext,groups,device],[52,24,48,64])):
++  struct.pack_into('<III',hdr,80+12*i,len(blob),len(entries),step)
++  for e in entries:assert len(e)==step;blob+=e
++ struct.pack_into('<I',hdr,44,len(blob));hdr[48:80]=H(blob);hdr[12:44]=bytes(32);hdr[12:44]=H(hdr)
++ assert len(hdr)+len(blob)<=maxs
++ head=bytearray(M);head[4096:4096+len(geom)]=geom;head[8192:8192+len(geom)]=geom
++ for i in range(2*slots):
++  j=atmeta+i*maxs;head[j:j+len(hdr)+len(blob)]=hdr+blob
++ chunks=[(0xcac1,0,len(head),None)]
++ pos=len(head)
++ for name,off,fn,size in imagefiles:
++  if off>pos:chunks.append((0xcac3,pos,off-pos,None))
++  chunks.append((0xcac1,off,size,fn));pos=off+size
++ if pos<LIMIT:chunks.append((0xcac3,pos,LIMIT-pos,None))
++ output='lite/HyperOS4-serenity-Lite-5120MiB.super.sparse.img'
++ with open(output+'.partial','wb') as o:
++  o.write(P('<I4H4I',0xed26ff3a,1,0,28,12,BS,LIMIT//BS,len(chunks),0))
++  for typ,off,n,fn in chunks:
++   assert n>0 and n%BS==0
++   o.write(P('<HHII',typ,0,n//BS,12+(n if typ==0xcac1 else 0)))
++   if fn:
++    with open(fn,'rb') as u:shutil.copyfileobj(u,o,8*M)
++   elif typ==0xcac1:o.write(head)
++ with open(output+'.partial','rb') as inf:
++  s=Sparse(inf)
++  slots_out=metadata(s)
++  assert s.n*s.b==LIMIT
++  for i in range(2*slots):
++   j=atmeta+i*maxs
++   assert s.read(j,len(hdr)+len(blob))==hdr+blob
++  assert slots_out[0]==slots_out[1]==slots_out[2]
++  for name,off,fn,n in imagefiles:
++   secs,typ,first,block=slots_out[0][name][0]
++   assert (secs,typ,first,block)==(n//512,0,off//512,0)
++   with open(fn,'rb') as src:
++    for i in range(0,n,8*M):
++     val=s.read(off+i,min(n-i,8*M))
++     assert val==src.read(len(val)),name
++ os.rename(output+'.partial',output)
++ print(output)
+diff --git a/tools/hyperos4-keep-five/no-app-cuts/lite-mi_ext.txt b/tools/hyperos4-keep-five/no-app-cuts/lite-mi_ext.txt
+new file mode 100644
+index 0000000..dc1e4c3
+--- /dev/null
++++ b/tools/hyperos4-keep-five/no-app-cuts/lite-mi_ext.txt
+@@ -0,0 +1,17 @@
++product/data-app/GlobalWPSLITE
++product/data-app/MICOMMUNITY_OVERSEA
++product/data-app/MISTORE_OVERSEA
++product/data-app/MIUICompassGlobal
++product/data-app/MIUIHuanjiGlobal
++product/data-app/MIDrop
++product/data-app/MiuiScanner
++product/data-app/SmartHome
++product/app/GoogleOne_arm64
++product/app/Gemini_arm64
++product/app/TiktokSubPkg
++product/priv-app/AppFinder
++product/priv-app/com.dti.aone
++product/priv-app/com.dti.millicom
++product/data-app/MiuiCalendarGlobal
++product/data-app/MIUINotes
++product/ai/taiyi
+diff --git a/tools/hyperos4-keep-five/no-app-cuts/lite-product.txt b/tools/hyperos4-keep-five/no-app-cuts/lite-product.txt
+new file mode 100644
+index 0000000..a9fa0ef
+--- /dev/null
++++ b/tools/hyperos4-keep-five/no-app-cuts/lite-product.txt
+@@ -0,0 +1,13 @@
++data-app/MIUIWeatherGlobal
++data-app/MIUICalculatorGlobal
++data-app/MIUIScreenRecorder
++app/Chrome64
++app/YouTube
++app/SpeechServicesByGoogle
++priv-app/VelvetCtS
++priv-app/MIUIMusicGlobal
++priv-app/MIUIAICR
++data-app/MiGalleryLockScreenGlobalOs4
++data-app/MIMediaEditorGlobal
++app/MiBugReportOS4Global
++priv-app/Wellbeing
+diff --git a/tools/hyperos4-keep-five/no-app-cuts/recipe.txt b/tools/hyperos4-keep-five/no-app-cuts/recipe.txt
+new file mode 100644
+index 0000000..3180cfa
+--- /dev/null
++++ b/tools/hyperos4-keep-five/no-app-cuts/recipe.txt
+@@ -0,0 +1,3 @@
++product_a lz4default
++mi_ext_a lz4default
++system_ext_a lz4default
+diff --git a/tools/hyperos4-keep-five/no-app-cuts/repack.sh b/tools/hyperos4-keep-five/no-app-cuts/repack.sh
+new file mode 100644
+index 0000000..27135e4
+--- /dev/null
++++ b/tools/hyperos4-keep-five/no-app-cuts/repack.sh
+@@ -0,0 +1,30 @@
++#!/bin/bash
++set -euo pipefail
++cd "$(dirname "$0")/.."
++p=$1; mode=$2
++export LD_LIBRARY_PATH="$PWD/tools/usr/lib/x86_64-linux-gnu"
++target="${p}_$mode"
++skip=()
++case "$p" in
++product_a) mapfile -t skip < no-app-cuts/lite-product.txt ;;
++mi_ext_a) mapfile -t skip < no-app-cuts/lite-mi_ext.txt ;;
++esac
++if [ ! -d "tree-$p" ]; then
++ mkdir -p "tree-$p"
++ EROFS_META_LOG="$PWD/$p.attrs" LD_PRELOAD="$PWD/record_meta.so" tools/usr/bin/fsck.erofs --preserve --xattrs --extract="$PWD/tree-$p" "verified-parts/original/$p.img"
++fi
++if [ ! -e "no-app-cuts/$p.tar" ]; then
++ python3 image_tar.py "$PWD/tree-$p" "$PWD/$p.attrs" "${skip[@]}" > "no-app-cuts/$p.tar.tmp"
++ mv "no-app-cuts/$p.tar.tmp" "no-app-cuts/$p.tar"
++fi
++case $mode in
++lz4tight) flags=(-zlz4hc,level=12 -Ededupe,fragments,ztailpacking) ;;
++lz4basic) flags=(-zlz4hc,level=12) ;;
++lz4default) flags=(-zlz4hc,level=6) ;;
++zstd) flags=(-zzstd,level=12) ;;
++*) exit 2 ;;
++esac
++tools/usr/bin/mkfs.erofs --quiet --workers=4 -b4096 -C65536 "${flags[@]}" --tar=f "lite/$target.part.img" "no-app-cuts/$p.tar"
++tools/usr/bin/fsck.erofs --extract "lite/$target.part.img"
++mv "lite/$target.part.img" "lite/$target.img"
++stat -c '%s %n' "lite/$target.img"
+diff --git a/tools/hyperos4-keep-five/prepare_source.py b/tools/hyperos4-keep-five/prepare_source.py
+new file mode 100644
+index 0000000..b618bb4
+--- /dev/null
++++ b/tools/hyperos4-keep-five/prepare_source.py
+@@ -0,0 +1,93 @@
++#!/usr/bin/env python3
++"""Fetch and validate the exact ROM input before any rebuild."""
++import os
++from pathlib import Path
++import re
++import shutil
++import subprocess
++import sys
++from urllib.parse import urlsplit
++from zipfile import BadZipFile, ZipFile
++
++EXPECTED_SHA = "97bc5cb66dda0f9eb05c89a408bfbe9b05d9eb43ddb0c37fdfb8578b8570dba4"
++IMAGE_MIN = 3 * 1024**3
++DOWNLOAD_CAP = 12 * 1024**3
++IMAGE = "super.sparse.img"
++RUN = re.compile(r"^/([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-9_.-]+)/actions/runs/([0-9]+)(?:/artifacts/[0-9]+)?/?$")
++
++def source_ref(spec, work):
++    if "://" not in spec:
++        local = Path(spec).resolve(strict=True)
++        if not local.is_file():
++            raise ValueError("Use a local ZIP or Android sparse image.")
++        return local
++    if any(ord(c) < 32 or ord(c) == 127 for c in spec):
++        raise ValueError("Invalid characters in source URL.")
++    u = urlsplit(spec)
++    if u.scheme != "https" or not u.hostname or u.username is not None or u.password is not None:
++        raise ValueError("Use an HTTPS download URL without a username or password.")
++    m = RUN.fullmatch(u.path) if u.netloc.lower() == "github.com" else None
++    if m:
++        if shutil.which("gh") is None:
++            raise ValueError("Install and sign in to GitHub CLI, or pass a fresh direct artifact URL.")
++        directory = work / "github-source"
++        directory.mkdir()
++        owner, repo, run_id = m.groups()
++        print("Downloading compressed-super-5 from the GitHub Actions run...", flush=True)
++        r = subprocess.run(["gh", "run", "download", run_id, "--repo", f"{owner}/{repo}",
++                           "--name", "compressed-super-5", "--dir", str(directory)])
++        if r.returncode:
++            raise ValueError("GitHub download failed. Check gh auth status and artifact availability.")
++        return directory / IMAGE
++    target = work / "source-download.part"
++    print("Downloading the source from the supplied HTTPS URL...", flush=True)
++    # Deliver the signed URL through stdin instead of embedding it in logs or curl arguments.
++    escaped = spec.replace("\\", "\\\\").replace('"', '\\"')
++    cfg = f'url = "{escaped}"\n'
++    try:
++        r = subprocess.run(["curl", "--disable", "--globoff", "--fail", "--show-error",
++                            "--location", "--proto", "=https", "--proto-redir", "=https",
++                            "--retry", "2", "--connect-timeout", "20", "--max-time", "3600",
++                            "--max-filesize", str(DOWNLOAD_CAP), "--output", str(target),
++                            "--config", "-"], input=cfg, text=True)
++        if r.returncode:
++            raise ValueError("Source download failed. If the signed link expired, copy a fresh link.")
++        if target.stat().st_size > DOWNLOAD_CAP:
++            raise ValueError("Downloaded file exceeded the 12 GiB safety limit.")
++        completed = work / "source-download"
++        target.rename(completed)
++        return completed
++    finally:
++        target.unlink(missing_ok=True)
++
++def prepare(src, out):
++    partial = out.with_suffix(".part")
++    try:
++        with src.open("rb") as fin:
++            magic = fin.read(4)
++            fin.seek(4096)
++            geo_magic = fin.read(4)
++        if magic == b"PK\x03\x04":
++            with ZipFile(src) as z:
++                matches = [i for i in z.infolist() if not i.is_dir()
++                           and Path(i.filename).name in (IMAGE, "super.img")]
++                if len(matches) != 1 or not IMAGE_MIN <= matches[0].file_size <= DOWNLOAD_CAP:
++                    raise ValueError("The ZIP must contain one full super.img or super.sparse.img.")
++                with z.open(matches[0]) as stream, partial.open("xb") as dst:
++                    shutil.copyfileobj(stream, dst, 8*1024**2)
++            partial.rename(out)
++        elif (magic == b"\x3a\xff\x26\xed" or geo_magic == b"\x67\x44\x6c\x61") and IMAGE_MIN <= src.stat().st_size <= DOWNLOAD_CAP:
++            out.symlink_to(src.resolve())
++        else:
++            raise ValueError("The input is not a full Android super image or ZIP. Use the saved download or a direct file URL.")
++    finally:
++        partial.unlink(missing_ok=True)
++
++if __name__ == "__main__":
++    try:
++        if len(sys.argv) != 3:
++            raise ValueError("Usage: prepare_source.py <local path or HTTPS URL> <working directory>")
++        wk = Path(sys.argv[2]).resolve(strict=True)
++        prepare(source_ref(sys.argv[1], wk), wk / IMAGE)
++    except (OSError, ValueError, RuntimeError, BadZipFile) as error:
++        sys.exit(f"Source check: {error}")
+diff --git a/tools/hyperos4-keep-five/record_meta.c b/tools/hyperos4-keep-five/record_meta.c
+new file mode 100644
+index 0000000..3f10ced
+--- /dev/null
++++ b/tools/hyperos4-keep-five/record_meta.c
+@@ -0,0 +1,21 @@
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/types.h>
++static FILE *out;
++static void emit(const unsigned char *p,size_t n) {
++ for (size_t i=0;i<n;i++) fprintf(out,"%02x",p[i]);
++}
++static void start(const char *tag,const char *p){
++ if (!out) {
++  const char *n=getenv("EROFS_META_LOG");
++  if (!n || !(out=fopen(n,"w"))) abort();
++ }
++ fprintf(out,"%s ",tag);emit((const unsigned char*)p,strlen(p));
++}
++int lchown(const char *p,uid_t u,gid_t g) {
++ start("O",p);fprintf(out," %u %u\n",u,g);return ferror(out)?-1:0;
++}
++int lsetxattr(const char *p,const char *k,const void *v,size_t n,int flags) {
++ start("X",p);fputc(' ',out);emit((const unsigned char*)k,strlen(k)); fputc(' ',out);emit(v,n);fputc('\n',out);return ferror(out)?-1:0;
++}
+diff --git a/tools/hyperos4-keep-five/trusted-partitions.sha256 b/tools/hyperos4-keep-five/trusted-partitions.sha256
+new file mode 100644
+index 0000000..0d23a3e
+--- /dev/null
++++ b/tools/hyperos4-keep-five/trusted-partitions.sha256
+@@ -0,0 +1,9 @@
++1c60181d3beeae38867a045871134c41935e41bfdf489ffb928efe4219a832c7 mi_ext_a
++3e6f55de63c9917a519d8e520ddce1951254f8247a3360730534d10ab02c56f2 odm_a
++a6544242d7c2bf518356ce32d49adebe50ccb3b9b9c291ae940dfebb5eff6014 product_a
++84c0f4e137a09a3d0636abfb179b8db2ed03a105fb69b1e686ac82aa05e1f945 system_a
++0c12c08cb93af2eeccdb81ac14176d709d190564e4ccbb71e4c67d23e945f350 system_dlkm_a
++59f8248bbce30b08f5288c0659890ff03f822376c8516118b228de8fa2db410c system_ext_a
++dbdc6d15046f6fdd1d06680b3da8bf8c112daea32cfc12fb0b31b58da4404bb8 uni_custom_a
++881330df8883606ff16a36f095f352f4222ba0f3a73e37437f6dd44b31fdd50a vendor_a
++deb8b735043e140bcec1aaa08cefb844225abc3c87fc20fdb4faa26e58f74eed vendor_dlkm_a
+diff --git a/tools/hyperos4-keep-five/verify_fs.sh b/tools/hyperos4-keep-five/verify_fs.sh
+new file mode 100644
+index 0000000..4716f8b
+--- /dev/null
++++ b/tools/hyperos4-keep-five/verify_fs.sh
+@@ -0,0 +1,8 @@
++#!/usr/bin/env bash
++set -euo pipefail
++p="$1"; oldtree="$2"; oldattrs="$3"; shift 3
++new="$PWD/trials/verified-$p"; newattrs="$PWD/trials/$p.verified.attrs"
++mkdir -p "$new"
++EROFS_META_LOG="$newattrs" LD_PRELOAD="$PWD/record_meta.so" tools/usr/bin/fsck.erofs --preserve --xattrs --extract="$new" "lite/$p.img"
++python3 verify_retained.py "$oldtree" "$new" "$oldattrs" "$newattrs" "$@"
++rm -rf -- "$new"
+diff --git a/tools/hyperos4-keep-five/verify_retained.py b/tools/hyperos4-keep-five/verify_retained.py
+new file mode 100644
+index 0000000..8280501
+--- /dev/null
++++ b/tools/hyperos4-keep-five/verify_retained.py
+@@ -0,0 +1,38 @@
++import hashlib,os,stat,sys
++orig,test,oa,ta=sys.argv[1:5]; paths=sys.argv[5:]
++def skip(p):return any(p==q or p.startswith(q+'/') for q in paths)
++def readattrs(f,d):
++ out=set(); root=os.path.abspath(d)
++ for l in open(f,encoding='ascii'):
++  k,p,a,b=l.rstrip('\n').split(' ')
++  kpath=os.path.relpath(os.fsdecode(bytes.fromhex(p)),root)
++  assert kpath!='..' and not kpath.startswith('../')
++  if not skip(kpath) or d==test:out.add((k,kpath,a,b))
++ return out
++def tree(d):
++ d=os.path.abspath(d)
++ out={}
++ def visit(p='.'):
++  f=os.path.join(d,p)
++  st=os.lstat(f);mode=st.st_mode
++  if stat.S_ISREG(mode):
++   with open(f,'rb') as q:data=hashlib.file_digest(q,'sha256').hexdigest()
++  elif stat.S_ISLNK(mode):data=os.readlink(f)
++  elif stat.S_ISDIR(mode):
++   for n in sorted(os.listdir(f)):
++    np=os.path.normpath(os.path.join(p,n))
++    if d==os.path.abspath(test) or not skip(np):visit(np)
++   data=''
++  else:raise RuntimeError('unexpected inode type '+p)
++  out[p]=(mode,data)
++ visit()
++ return out
++a,b=tree(orig),tree(test)
++x,y=readattrs(oa,orig),readattrs(ta,test)
++if a!=b or x!=y:
++ print('only source', sorted(set(a)-set(b))[:30])
++ print('only output',sorted(set(b)-set(a))[:30])
++ print('metadata or file delta',[(p,a[p],b[p]) for p in a.keys()&b.keys() if a[p]!=b[p]][:20])
++ print('xattr/ownership delta',sorted(x-y)[:10],sorted(y-x)[:10])
++ raise SystemExit(1)
++print('verified',len(a),'paths and',len(x),'ownership and xattr records')
+diff --git a/tools/hyperos4-keep-five/verify_source_partitions.py b/tools/hyperos4-keep-five/verify_source_partitions.py
+new file mode 100644
+index 0000000..b85b84a
+--- /dev/null
++++ b/tools/hyperos4-keep-five/verify_source_partitions.py
+@@ -0,0 +1,109 @@
++"""Check and optionally extract only partitions from the intended port."""
++import contextlib
++import hashlib
++import io
++import os
++from pathlib import Path
++import re
++import sys
++
++from inspect_super import Sparse, metadata
++
++class Raw:
++    def __init__(self, f):
++        self.f = f
++        self.b = 4096
++        self.size = os.fstat(f.fileno()).st_size
++        if self.size % self.b:
++            raise ValueError("Raw image size is not 4096-byte aligned.")
++        self.n = self.size // self.b
++
++    def read(self, offset, n):
++        if offset < 0 or n < 0 or offset + n > self.size:
++            raise ValueError("Read outside the raw image.")
++        self.f.seek(offset)
++        b = self.f.read(n)
++        if len(b) != n:
++            raise ValueError("Short read from the raw image.")
++        return b
++
++def open_image(fp):
++    magic = fp.read(4)
++    fp.seek(0)
++    return Sparse(fp) if magic == b"\x3a\xff\x26\xed" else Raw(fp)
++
++def layout(a, template=False):
++    with contextlib.redirect_stdout(io.StringIO()):
++        return metadata(a, first_only=not template)[0]
++
++def verify(src, kit, extract=None):
++    expected = {}
++    for line in (kit / "trusted-partitions.sha256").read_text(encoding="ascii").splitlines():
++        digest, name = line.split()
++        if not re.fullmatch(r"[a-z0-9_]+", name) or not re.fullmatch(r"[a-f0-9]{64}", digest) or name in expected:
++            raise ValueError("Invalid built-in partition manifest.")
++        expected[name] = digest
++    with (kit / "layout-metadata-only.sparse").open("rb") as f:
++        reference = layout(open_image(f), template=True)
++    if {n for n, extents in reference.items() if extents} != expected.keys():
++        raise ValueError("Built-in manifest and layout disagree.")
++    with src.open("rb") as f:
++        image = open_image(f)
++        candidate = layout(image)
++        if set(candidate) != set(reference):
++            raise ValueError("Partition list does not match the verified HyperOS port.")
++        if extract is not None:
++            extract.mkdir(exist_ok=False)
++        physical = []
++        span = image.n * image.b
++        for name, extents in candidate.items():
++            length = sum(e[0] for e in extents) * 512
++            if length != sum(e[0] for e in reference[name]) * 512:
++                raise ValueError(f"Partition {name} has a different size; this is not the verified source.")
++            for sectors, typ, first, dev in extents:
++                if sectors <= 0 or dev != 0 or typ not in (0, 1):
++                    raise ValueError(f"Invalid extent for {name}.")
++                if typ == 0:
++                    start = first * 512
++                    end = start + sectors * 512
++                    if start < 1024**2 or end > span:
++                        raise ValueError(f"Invalid physical range for {name}.")
++                    physical.append((start, end))
++        prev = 0
++        for start, end in sorted(physical):
++            if start < prev:
++                raise ValueError("Source extents overlap.")
++            prev = end
++        for name, digest in expected.items():
++            hashobj = hashlib.sha256()
++            tmp = extract / (name + ".part") if extract else None
++            try:
++                with (tmp.open("xb") if tmp else contextlib.nullcontext(None)) as out:
++                    for sectors, typ, first, dev in candidate[name]:
++                        size = sectors * 512
++                        for off in range(0, size, 8*1024**2):
++                            n = min(8*1024**2, size-off)
++                            b = image.read(first*512+off, n) if typ == 0 else bytes(n)
++                            hashobj.update(b)
++                            if out is not None:
++                                if b.count(0)==len(b):out.seek(len(b),1)
++                                else:out.write(b)
++                    if out is not None:out.truncate()
++                if hashobj.hexdigest() != digest:
++                    raise ValueError(f"SHA-256 mismatch for {name}. The input is not byte-identical to the verified port.")
++                if tmp:
++                    tmp.rename(extract / (name + ".img"))
++            finally:
++                if tmp:
++                    tmp.unlink(missing_ok=True)
++            print(f"Verified partition {name}",flush=True)
++    print("All nine source partitions match the verified HyperOS 4 port.",flush=True)
++
++if __name__ == "__main__":
++    try:
++        if sys.flags.optimize:
++            raise ValueError("Do not run with python -O; safety assertions must stay enabled.")
++        verify(Path(sys.argv[1]), Path(__file__).resolve().parent,
++               Path(sys.argv[2]) if len(sys.argv)>2 else None)
++    except (AssertionError, IndexError, OSError, KeyError, ValueError) as error:
++        sys.exit(f"Partition verification failed: {error or 'invalid sparse image or metadata'}")

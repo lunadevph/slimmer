@@ -1,0 +1,21 @@
+diff --git a/tools/hyperos4-keep-five/no-app-cuts/lite-mi_ext.txt b/tools/hyperos4-keep-five/no-app-cuts/lite-mi_ext.txt
+index dc1e4c3..002558b 100644
+--- a/tools/hyperos4-keep-five/no-app-cuts/lite-mi_ext.txt
++++ b/tools/hyperos4-keep-five/no-app-cuts/lite-mi_ext.txt
+@@ -13,5 +13,3 @@ product/priv-app/AppFinder
+ product/priv-app/com.dti.aone
+ product/priv-app/com.dti.millicom
+ product/data-app/MiuiCalendarGlobal
+-product/data-app/MIUINotes
+-product/ai/taiyi
+diff --git a/tools/hyperos4-keep-five/no-app-cuts/lite-product.txt b/tools/hyperos4-keep-five/no-app-cuts/lite-product.txt
+index a9fa0ef..a770068 100644
+--- a/tools/hyperos4-keep-five/no-app-cuts/lite-product.txt
++++ b/tools/hyperos4-keep-five/no-app-cuts/lite-product.txt
+@@ -8,6 +8,3 @@ priv-app/VelvetCtS
+ priv-app/MIUIMusicGlobal
+ priv-app/MIUIAICR
+ data-app/MiGalleryLockScreenGlobalOs4
+-data-app/MIMediaEditorGlobal
+-app/MiBugReportOS4Global
+-priv-app/Wellbeing

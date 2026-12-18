@@ -1,0 +1,32 @@
+diff --git a/tools/hyperos4-keep-five/build-keep-five.sh b/tools/hyperos4-keep-five/build-keep-five.sh
+index 14cc618..87c3cc0 100644
+--- a/tools/hyperos4-keep-five/build-keep-five.sh
++++ b/tools/hyperos4-keep-five/build-keep-five.sh
+@@ -36,6 +36,7 @@ while read -r p mode; do
+   target="${p}_$mode"
+   skip=()
+   case "$p" in
++    vendor_a) mapfile -t skip < no-app-cuts/lite-vendor.txt ;;
+     product_a) mapfile -t skip < no-app-cuts/lite-product.txt ;;
+     mi_ext_a) mapfile -t skip < no-app-cuts/lite-mi_ext.txt ;;
+   esac
+diff --git a/tools/hyperos4-keep-five/no-app-cuts/lite-vendor.txt b/tools/hyperos4-keep-five/no-app-cuts/lite-vendor.txt
+new file mode 100644
+index 0000000..0bd70cb
+--- /dev/null
++++ b/tools/hyperos4-keep-five/no-app-cuts/lite-vendor.txt
+@@ -0,0 +1,2 @@
++etc/init/univiewdv.rc
++etc/init/uniview-default.rc
+diff --git a/tools/hyperos4-keep-five/no-app-cuts/repack.sh b/tools/hyperos4-keep-five/no-app-cuts/repack.sh
+index 27135e4..01ee4d9 100644
+--- a/tools/hyperos4-keep-five/no-app-cuts/repack.sh
++++ b/tools/hyperos4-keep-five/no-app-cuts/repack.sh
+@@ -6,6 +6,7 @@ export LD_LIBRARY_PATH="$PWD/tools/usr/lib/x86_64-linux-gnu"
+ target="${p}_$mode"
+ skip=()
+ case "$p" in
++vendor_a) mapfile -t skip < no-app-cuts/lite-vendor.txt ;;
+ product_a) mapfile -t skip < no-app-cuts/lite-product.txt ;;
+ mi_ext_a) mapfile -t skip < no-app-cuts/lite-mi_ext.txt ;;
+ esac

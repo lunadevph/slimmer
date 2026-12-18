@@ -1,0 +1,10 @@
+diff --git a/tools/hyperos4-keep-five/no-app-cuts/recipe.txt b/tools/hyperos4-keep-five/no-app-cuts/recipe.txt
+index 3180cfa..e4109f0 100644
+--- a/tools/hyperos4-keep-five/no-app-cuts/recipe.txt
++++ b/tools/hyperos4-keep-five/no-app-cuts/recipe.txt
+@@ -1,3 +1,5 @@
+ product_a lz4default
+ mi_ext_a lz4default
+ system_ext_a lz4default
++system_a lz4basic
++vendor_a lz4basic
