@@ -1,0 +1,82 @@
+name: HyperOS 4 Full | one ZIP with super.img
+"on":
+  push:
+    branches: [full-hyperos4-single-zip-20261219]
+    paths: [.github/workflows/hyperos4-full-single-zip.yml]
+permissions:
+  contents: read
+concurrency:
+  group: hyperos4-full-single-zip-20261219
+  cancel-in-progress: false
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Verify release parts and recover the unchanged super.img
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, os, pathlib, re, struct, subprocess, zipfile
+          base = "https://github.com/lunadevph/slimmer/releases/download/hyperos4-serenity-full-5120mib-20261219/"
+          parts = [
+              ("HyperOS4-serenity-Full-5120MiB.experimental.zip.001", 1992294400, "dd524376f3c8bb9f4b184cd80d9f0183f7f0131a26170cc50052d003a5149881"),
+              ("HyperOS4-serenity-Full-5120MiB.experimental.zip.002", 1992294400, "dd34ab9da0b37b25e40e61f22cfa5e93bb848941116c16be14041b887d6228ed"),
+              ("HyperOS4-serenity-Full-5120MiB.experimental.zip.003", 1273658228, "5f0bf70badf7c5475e7173814cc04fb46baaa21293d9120695c5df95dc2c64d5"),
+          ]
+          expected_name = "HyperOS4-serenity-Full-5120MiB.experimental.super.sparse.img"
+          cmd = ["curl", "--fail", "--location", "--silent", "--show-error", "--connect-timeout", "20", "--max-time", "300"]
+          checksum = subprocess.check_output(cmd + [base + "SUPER-SHA256.txt"])
+          if hashlib.sha256(checksum).hexdigest() != "6a5d011e74668229f0ba7e44b9c8984a314c7faac02623d910ea9cba97caa772":
+              raise SystemExit("Release checksum record changed")
+          expected, member = checksum.decode().strip().split(maxsplit=1)
+          if member != expected_name or not re.fullmatch("[0-9a-f]{64}", expected):
+              raise SystemExit("Unexpected release checksum record")
+          source = pathlib.Path("verified-full-joined.zip")
+          with source.open("wb") as joined:
+              for name, length, digest in parts:
+                  h = hashlib.sha256()
+                  total = 0
+                  with subprocess.Popen(cmd + [base + name], stdout=subprocess.PIPE) as p:
+                      while data := p.stdout.read(2 << 20):
+                          joined.write(data)
+                          h.update(data)
+                          total += len(data)
+                      if p.wait() or total != length or h.hexdigest() != digest:
+                          raise SystemExit(f"Release volume failed verification: {name}")
+                  print(f"Verified {name}: {total:,} bytes", flush=True)
+          dest = pathlib.Path("artifact/super.img")
+          dest.parent.mkdir()
+          h = hashlib.sha256()
+          with zipfile.ZipFile(source) as z:
+              if z.namelist() != [expected_name]:
+                  raise SystemExit("Joined release does not contain exactly the expected image")
+              with z.open(expected_name) as src, dest.open("wb") as dst:
+                  head = src.read(28)
+                  magic, major, minor, fh, ch, bs, count, chunks, crc = struct.unpack("<I4H4I", head)
+                  if magic != 0xed26ff3a or major != 1 or bs * count != 5120 * 1024 * 1024:
+                      raise SystemExit("Unexpected sparse super geometry")
+                  dst.write(head)
+                  h.update(head)
+                  while data := src.read(2 << 20):
+                      dst.write(data)
+                      h.update(data)
+          if h.hexdigest() != expected:
+              raise SystemExit("Extracted super.img does not match the published release")
+          source.unlink()
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as s:
+              print("One Actions ZIP containing one sparse super.img. No firmware changes.", file=s)
+              print(f"Verified firmware image: {dest.stat().st_size:,} bytes; expands to 5,120 MiB.", file=s)
+              print(f"super.img SHA-256: `{expected}`", file=s)
+              print("Experimental; offline checks only. Do not flash pending device verification.", file=s)
+          PY
+      - name: Upload the single ZIP
+        id: upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: HyperOS4-serenity-Full-5120MiB.experimental
+          path: artifact/super.img
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 7
