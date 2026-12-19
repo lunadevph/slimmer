@@ -1,0 +1,77 @@
+name: Publish HyperOS 4 release with verified downloads
+"on":
+  push:
+    branches: [full-hyperos4-single-zip-20261219]
+    paths: [.github/workflows/hyperos4-download-release.yml]
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: hyperos4-artifact-download-release
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 36
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PACKAGING_RUN: "50459604977"
+      PACKAGING_SHA: 94f734b122a47c1bac4a189cadd1b5e330107c88
+      RELEASE_TAG: hyperos-4
+    steps:
+      - name: Verify both artifacts, then publish the experimental release
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import datetime as dt
+          import json, os, pathlib, subprocess, time
+          repo = os.environ["GITHUB_REPOSITORY"]
+          if repo.lower() != "lunadevph/slimmer":
+              raise SystemExit("Unexpected repository")
+          run_id = os.environ["PACKAGING_RUN"]
+          sha = os.environ["PACKAGING_SHA"]
+          tag = os.environ["RELEASE_TAG"]
+          endpoint = f"repos/{repo}/actions/runs/{run_id}"
+          expected = ("HyperOS4-serenity-Full-5120MiB.experimental",
+                      "HyperOS4-serenity-Full-5120MiB-DSU.experimental")
+          def api(s):
+              return json.loads(subprocess.check_output(["gh", "api", s], text=True))
+          for attempt in range(99):
+              run = api(endpoint)
+              if run["head_sha"] != sha:
+                  raise SystemExit("Unexpected packaging commit")
+              if run["status"] == "completed":
+                  if run["conclusion"] != "success":
+                      raise SystemExit(f"Packaging run ended with {run['conclusion']}; no release was published")
+                  rows = api(endpoint + "/artifacts")["artifacts"]
+                  files = {r["name"]: r for r in rows if not r["expired"] and r["size_in_bytes"] > 2 * 1024**3}
+                  if all(x in files for x in expected):
+                      break
+              if attempt % 6 == 0:
+                  print(f"Packaging run {run_id}: {run['status']}; both files not verified yet", flush=True)
+              time.sleep(20)
+          else:
+              raise SystemExit("Timed out waiting for both verified downloads")
+          urls = [f"https://github.com/{repo}/actions/runs/{run_id}/artifacts/{files[x]['id']}" for x in expected]
+          until = min(files[x]["expires_at"] for x in expected)
+          expiry = dt.datetime.fromisoformat(until.replace("Z","+00:00")).strftime("%Y-%m-%d %H:%M UTC")
+          body = "\n".join([
+              "Based on the HyperOS 4 port, compressed to fit the original super partition without repartitioning.",
+              "",
+              "## Download",
+              f"- [Full ZIP with super.img]({urls[0]})",
+              f"- [Full DSU package]({urls[1]})",
+              "",
+              f"GitHub sign-in is required. Download before {expiry}. For DSU, open the Actions ZIP once and use the inner DSU ZIP.",
+              "",
+              "**Experimental:** all original apps are included. The 5,120 MiB fit was verified offline. Neither package has been boot-tested. Do not flash yet.",
+          ]) + "\n"
+          notes = pathlib.Path("release-notes.md")
+          notes.write_text(body)
+          subprocess.run(["gh","release","create",tag,"--repo",repo,"--target",sha,"--title","HyperOS 4","--prerelease","--notes-file",str(notes)], check=True)
+          live = api(f"repos/{repo}/releases/tags/{tag}")
+          if live["draft"] or not live["prerelease"] or live["name"] != "HyperOS 4" or not all(u in live["body"] for u in urls):
+              raise SystemExit("Could not verify the live release")
+          print(live["html_url"], flush=True)
+          PY
