@@ -11,15 +11,19 @@ concurrency:
 jobs:
   package:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 90
     steps:
       - name: Verify release parts and recover the unchanged super.img
+        id: recover
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
           python3 - <<'PY'
           import hashlib, os, pathlib, re, struct, subprocess, zipfile
-          base = "https://github.com/lunadevph/slimmer/releases/download/hyperos4-serenity-full-5120mib-20261219/"
+          base = "https://api.github.com/repos/lunadevph/slimmer/releases/assets/"
           parts = [
               ("HyperOS4-serenity-Full-5120MiB.experimental.zip.001", 1992294400, "dd524376f3c8bb9f4b184cd80d9f0183f7f0131a26170cc50052d003a5149881"),
               ("HyperOS4-serenity-Full-5120MiB.experimental.zip.002", 1992294400, "dd34ab9da0b37b25e40e61f22cfa5e93bb848941116c16be14041b887d6228ed"),
@@ -27,7 +31,8 @@ jobs:
           ]
           expected_name = "HyperOS4-serenity-Full-5120MiB.experimental.super.sparse.img"
           cmd = ["curl", "--fail", "--location", "--silent", "--show-error", "--connect-timeout", "20", "--max-time", "300"]
-          checksum = subprocess.check_output(cmd + [base + "SUPER-SHA256.txt"])
+          cmd += ["--header", "Accept: application/octet-stream", "--header", "Authorization: Bearer " + os.environ["GH_TOKEN"]]
+          checksum = subprocess.check_output(cmd + [base + "904562808"])
           if hashlib.sha256(checksum).hexdigest() != "6a5d011e74668229f0ba7e44b9c8984a314c7faac02623d910ea9cba97caa772":
               raise SystemExit("Release checksum record changed")
           expected, member = checksum.decode().strip().split(maxsplit=1)
@@ -38,7 +43,8 @@ jobs:
               for name, length, digest in parts:
                   h = hashlib.sha256()
                   total = 0
-                  with subprocess.Popen(cmd + [base + name], stdout=subprocess.PIPE) as p:
+                  asset_id = {"001": "904562811", "002": "904562804", "003": "904562810"}[name[-3:]]
+                  with subprocess.Popen(cmd + [base + asset_id], stdout=subprocess.PIPE) as p:
                       while data := p.stdout.read(2 << 20):
                           joined.write(data)
                           h.update(data)
@@ -71,7 +77,40 @@ jobs:
               print(f"super.img SHA-256: `{expected}`", file=s)
               print("Experimental; offline checks only. Do not flash pending device verification.", file=s)
           PY
-      - name: Upload the single ZIP
+      - name: Check out the pinned full-build and DSU tools
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: b2336815a39a1f99e6d98b53aae20fb5c136e4a6
+          path: tools-checkout
+          persist-credentials: false
+      - name: Rebuild Full if release-byte recovery was unavailable
+        if: steps.recover.outcome == 'failure'
+        shell: bash
+        working-directory: tools-checkout
+        env:
+          HYPEROS_SOURCE: ${{ secrets.HYPEROS_SOURCE_URL || 'https://pixeldrain.net/api/file/XDBsk2f3' }}
+        run: |
+          set -euo pipefail
+          rm -f -- ../verified-full-joined.zip
+          sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache
+          test "$(df -PB1 . | awk 'NR==2 {print $4}')" -ge 32212254720
+          mkdir -p ../artifact
+          docker run --rm -e HYPEROS_SOURCE -e GITHUB_WORKSPACE=/work -v "$PWD:/work" -v "$GITHUB_WORKSPACE/artifact:/artifact" -w /work debian:13-slim bash -euc '
+            apt-get -qq update
+            apt-get -yqq install --no-install-recommends ca-certificates curl gcc libc6-dev python3 xz-utils zip libselinux1 libuuid1 liblz4-1 liblzma5 zlib1g libdeflate0 libzstd1 libxxhash0 libcurl4t64 libssl3t64 libjson-c5
+            bash tools/hyperos4-full/build-release.sh
+            shopt -s nullglob
+            imgs=(full-rom.*/HyperOS4-serenity-Full-5120MiB.experimental.super.sparse.img)
+            test "${#imgs[@]}" -eq 1
+            work=${imgs[0]%/*}
+            (cd "$work"; sha256sum -c ../dist/SUPER-SHA256.txt)
+            mv -f -- "${imgs[0]}" /artifact/super.img
+            chmod 0644 /artifact/super.img
+            rm -rf -- "$work"
+            rm -f -- dist/*.zip.00[123]
+          '
+          cat dist/FIT.txt >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload the single super ZIP
         id: upload
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -79,4 +118,22 @@ jobs:
           path: artifact/super.img
           if-no-files-found: error
           compression-level: 1
+          retention-days: 7
+      - name: Package the verified Full image as a store-only DSU
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dsu
+          sha=$(sha256sum artifact/super.img | cut -d' ' -f1)
+          PYTHONPATH=tools-checkout/tools/hyperos4-keep-five python3 tools-checkout/tools/hyperos4-keep-five/package-dsu.py \
+            artifact/super.img dsu/HyperOS4-serenity-Full-5120MiB-DSU.experimental.zip --expected-sha256 "$sha" | tee dsu-report.txt
+          cat dsu-report.txt >> "$GITHUB_STEP_SUMMARY"
+          echo "Experimental raw EROFS DSU; no device boot test." >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload the one-file DSU package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: HyperOS4-serenity-Full-5120MiB-DSU.experimental
+          path: dsu/HyperOS4-serenity-Full-5120MiB-DSU.experimental.zip
+          if-no-files-found: error
+          compression-level: 0
           retention-days: 7
