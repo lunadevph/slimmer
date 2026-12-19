@@ -1,0 +1,69 @@
+name: Publish full HyperOS 4 as a prerelease
+"on":
+  push:
+    branches: [full-hyperos4-release-20261219]
+    paths: [.github/workflows/hyperos4-full-release.yml]
+permissions:
+  contents: write
+concurrency:
+  group: hyperos4-serenity-full-release
+  cancel-in-progress: false
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Prepare runner storage
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache
+          test "$(df -PB1 . | awk 'NR==2 {print $4}')" -ge 32212254720
+      - name: Rebuild and verify all original apps and assets
+        shell: bash
+        env:
+          HYPEROS_SOURCE: ${{ secrets.HYPEROS_SOURCE_URL || 'https://pixeldrain.net/api/file/XDBsk2f3' }}
+        run: |
+          set -euo pipefail
+          docker run --rm -e HYPEROS_SOURCE -e GITHUB_WORKSPACE=/work -v "$GITHUB_WORKSPACE:/work" -w /work debian:13-slim bash -euc '
+            apt-get -qq update
+            apt-get -yqq install --no-install-recommends ca-certificates curl gcc libc6-dev python3 xz-utils zip libselinux1 libuuid1 liblz4-1 liblzma5 zlib1g libdeflate0 libzstd1 libxxhash0 libcurl4t64 libssl3t64 libjson-c5
+            bash tools/hyperos4-full/build-release.sh
+          '
+      - name: Upload, verify, and publish GitHub prerelease
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: hyperos4-serenity-full-5120mib-20261219
+        run: |
+          set -euo pipefail
+          title='HyperOS 4 Full for Redmi A5 / POCO C71 (serenity) · Experimental'
+          cat > notes.md <<'NOTES'
+          **Experimental, offline verification only. Do not flash yet.** This build has not been boot-tested on a device. Stock-kernel EROFS Zstd and Android Verified Boot compatibility are unverified.
+
+          The full original port, including all 30 apps and components removed in Lite. No debloat, no resized physical partition. It fits the stock 5,120 MiB `super`. Based on the verified FarrizDesignPro / cinnamonbun HyperOS 4 hotfix port.
+
+          Download the three `.zip.001`–`.zip.003` assets into one folder. Join them in numeric order, then extract the resulting ZIP once. Do not flash the split files. `SHA256SUMS.txt` checks the downloads; `SUPER-SHA256.txt` checks the extracted image.
+
+          On Linux or Termux, join with:
+
+          ```sh
+          cat HyperOS4-serenity-Full-5120MiB.experimental.zip.00[123] > HyperOS4-full.zip
+          ```
+
+          NOTES
+          cat dist/FIT.txt >> notes.md
+          gh release create "$TAG" dist/*.zip.* dist/SHA256SUMS.txt dist/SUPER-SHA256.txt dist/FIT.txt --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --prerelease --title "$title" --notes-file notes.md
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets > assets.json
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          got = {a['name']: a['size'] for a in json.load(open('assets.json'))['assets']}
+          expected = {p.name: p.stat().st_size for p in Path('dist').iterdir()}
+          assert len(expected) == 6 and got == expected, (got, expected)
+          PY
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json url,isDraft,isPrerelease,assets
